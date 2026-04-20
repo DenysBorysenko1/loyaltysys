@@ -51,6 +51,8 @@ func (w *Worker) Run(ctx context.Context) {
 
 func (w *Worker) processBatch(ctx context.Context) {
 	orders, err := w.repo.ListOrdersPendingAccrual(50)
+	logger.Log.Info("Orders to process count: ", zap.Int("orders", len(orders)))
+
 	if err != nil {
 		logger.Log.Info("accrual worker: list orders", zap.Error(err))
 		return
