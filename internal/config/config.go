@@ -26,9 +26,9 @@ func init() {
 }
 
 func Load() {
+	_ = env.Parse(&Cfg)
+
 	if !flag.Parsed() {
 		flag.Parse()
 	}
-
-	_ = env.Parse(&Cfg)
 }

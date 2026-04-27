@@ -1,6 +1,7 @@
 package accrual_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -54,7 +55,10 @@ func TestClientRetryAfter(t *testing.T) {
 
 	c := accrual.NewClient(srv.URL)
 	res, err := c.GetOrder("1")
-	require.NoError(t, err)
+	require.Error(t, err)
+	var rateLimitErr *accrual.RateLimitError
+	require.True(t, errors.As(err, &rateLimitErr))
 	assert.Equal(t, http.StatusTooManyRequests, res.HTTPStatus)
 	assert.Equal(t, 60, res.RetryAfter)
+	assert.Equal(t, 60, rateLimitErr.RetryAfter)
 }

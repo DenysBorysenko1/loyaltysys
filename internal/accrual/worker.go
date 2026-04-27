@@ -2,8 +2,11 @@ package accrual
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gophermart/internal/config"
@@ -24,11 +27,15 @@ const (
 type Worker struct {
 	repo   *repository.PostgresRepository
 	client *Client
+
+	pauseUntilNano int64
 }
 
 func NewWorker(repo *repository.PostgresRepository, client *Client) *Worker {
 	return &Worker{repo: repo, client: client}
 }
+
+const workerPoolSize = 5
 
 func (w *Worker) Run(ctx context.Context) {
 	if w.client == nil || strings.TrimSpace(config.Cfg.AccrualSystemAddress) == "" {
@@ -51,43 +58,61 @@ func (w *Worker) Run(ctx context.Context) {
 
 func (w *Worker) processBatch(ctx context.Context) {
 	orders, err := w.repo.ListOrdersPendingAccrual(50)
-	logger.Log.Info("Orders to process count: ", zap.Int("orders", len(orders)))
-
 	if err != nil {
 		logger.Log.Info("accrual worker: list orders", zap.Error(err))
 		return
 	}
+	logger.Log.Info("accrual worker: orders to process", zap.Int("orders", len(orders)))
+
+	jobs := make(chan model.Order)
+	var wg sync.WaitGroup
+
+	for range workerPoolSize {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case ord, ok := <-jobs:
+					if !ok {
+						return
+					}
+					w.handleOrder(ctx, ord)
+				}
+			}
+		}()
+	}
 
 	for _, ord := range orders {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
 			return
+		case jobs <- ord:
 		}
-		w.handleOrder(ctx, ord)
 	}
+
+	close(jobs)
+	wg.Wait()
 }
 
 func (w *Worker) handleOrder(ctx context.Context, ord model.Order) {
-	res, err := w.client.GetOrder(ord.OrderNumber)
-	if err != nil {
-		logger.Log.Info("accrual worker: request failed", zap.String("order", ord.OrderNumber), zap.Error(err))
+	if !w.waitIfRateLimited(ctx) {
 		return
 	}
 
-	for res.HTTPStatus == http.StatusTooManyRequests {
-		wait := res.RetryAfter
-		if wait <= 0 {
-			wait = 60
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Duration(wait) * time.Second):
-		}
-		res, err = w.client.GetOrder(ord.OrderNumber)
-		if err != nil {
-			logger.Log.Info("accrual worker: retry failed", zap.String("order", ord.OrderNumber), zap.Error(err))
+	res, err := w.client.GetOrder(ord.OrderNumber)
+	if err != nil {
+		var rateLimitErr *RateLimitError
+		if errors.As(err, &rateLimitErr) {
+			w.pauseWorkers(rateLimitErr.RetryAfter)
 			return
 		}
+		logger.Log.Info("accrual worker: request failed", zap.String("order", ord.OrderNumber), zap.Error(err))
+		return
 	}
 
 	switch res.HTTPStatus {
@@ -98,6 +123,48 @@ func (w *Worker) handleOrder(ctx context.Context, ord model.Order) {
 	default:
 		logger.Log.Info("accrual worker: unexpected status",
 			zap.String("order", ord.OrderNumber), zap.Int("status", res.HTTPStatus))
+	}
+}
+
+func (w *Worker) pauseWorkers(seconds int) {
+	if seconds <= 0 {
+		seconds = 60
+	}
+
+	newDeadline := time.Now().Add(time.Duration(seconds) * time.Second).UnixNano()
+	for {
+		current := atomic.LoadInt64(&w.pauseUntilNano)
+		if current >= newDeadline {
+			return
+		}
+		if atomic.CompareAndSwapInt64(&w.pauseUntilNano, current, newDeadline) {
+			logger.Log.Info("accrual worker: received rate limit, pausing workers", zap.Int("retry_after", seconds))
+			return
+		}
+	}
+}
+
+func (w *Worker) waitIfRateLimited(ctx context.Context) bool {
+	pauseUntil := atomic.LoadInt64(&w.pauseUntilNano)
+	if pauseUntil == 0 {
+		return true
+	}
+
+	waitDuration := time.Until(time.Unix(0, pauseUntil))
+	if waitDuration <= 0 {
+		atomic.CompareAndSwapInt64(&w.pauseUntilNano, pauseUntil, 0)
+		return true
+	}
+
+	timer := time.NewTimer(waitDuration)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		atomic.CompareAndSwapInt64(&w.pauseUntilNano, pauseUntil, 0)
+		return true
 	}
 }
 
